@@ -1,0 +1,18 @@
+MyPhotosphere captures full 360° photospheres, like the old "Photo Sphere" mode of Google Camera, and saves them in a format that Google Photos and other viewers recognise as 360° (drag to look around).
+
+How it works: hold the phone upright, press the shutter and aim at the circles that appear around you. The app takes each shot when you hold still, locks exposure and white balance, then aligns and stitches everything on the phone.
+
+Features:
+• Guided capture with a spherical grid, a level and thumbnails of the shots already taken
+• Portrait or landscape capture (the orientation is locked once the first shot is taken)
+• Automatic alignment with image matching and blending that hides seams
+• Field-of-view self-calibration on the first sphere
+• Partial spheres are cropped to a clean rectangle
+• "Tiny Planet" tool with live preview, to turn any sphere into a little planet
+• Keeps (or deletes) the partial photos, hidden from the gallery
+• Italian and English
+• No ads, no tracking, no network access, no Google Play Services
+
+Photospheres are saved in DCIM/MyPhotosphere. For best results rotate around the phone itself, keeping it close to your body, and avoid moving subjects. Nearby objects can show some ghosting.
+
+Free software, GNU GPL v3 or later. Made by magen1 for the good old photosphere photographers.

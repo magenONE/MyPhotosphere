@@ -1,0 +1,19 @@
+*.iml
+.gradle
+/local.properties
+/.idea
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+
+# Chiavi di firma e file generati: NON vanno mai pubblicati
+*.jks
+*.keystore
+keystore.properties
+*.apk
+*.aab
+/app/release
+/app/build

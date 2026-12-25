@@ -1,0 +1,4 @@
+# Regole per R8 (riduzione del codice nella versione "release").
+# OpenCV chiama classi Java dal codice nativo: non vanno rinominate né rimosse.
+-keep class org.opencv.** { *; }
+-dontwarn org.opencv.**
