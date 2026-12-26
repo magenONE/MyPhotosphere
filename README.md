@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/Banner.jpg" width="855px" alt="Banner">
+</p>
+
 # MyPhotosphere
 
 Capture full **360° photospheres** on Android, like the old Google Camera "Photo Sphere" mode. The sphere is stitched on your phone and saved in the standard GPano format, so Google Photos and other viewers show the 360° badge and let you drag and rotate.
