@@ -6,20 +6,23 @@ import android.net.Uri
 import android.util.Log
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -28,6 +31,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.myphotosphere.app.ui.theme.AppHint
+import org.myphotosphere.app.ui.theme.AppNight
+import org.myphotosphere.app.ui.theme.AppPanel
+import org.myphotosphere.app.ui.theme.AppTextSoft
+import kotlin.math.atan2
+import kotlin.math.hypot
 
 private const val TAG_TP = "Fotosfera"
 
@@ -38,21 +47,37 @@ private data class PlanetParams(
     val inverted: Boolean
 )
 
+private val SIZE_RANGE = 0.25f..0.9f
+
+// Riporta un angolo tra -180 e 180 gradi.
+private fun wrapDeg(a: Float): Float {
+    var x = a
+    while (x > 180f) x -= 360f
+    while (x < -180f) x += 360f
+    return x
+}
+
 @Composable
-fun TinyPlanetScreen(sourceUri: Uri, onClose: () -> Unit) {
+fun TinyPlanetScreen(
+    sourceUri: Uri,
+    onPickAnother: () -> Unit,
+    onOpen: (Uri) -> Unit,
+    onClose: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var srcLow by remember { mutableStateOf<EquirectSource?>(null) }
     var srcHigh by remember { mutableStateOf<EquirectSource?>(null) }
     var failed by remember { mutableStateOf(false) }
-    var size by remember { mutableFloatStateOf(0.45f) }
+    var planetSize by remember { mutableFloatStateOf(0.45f) }
     var squash by remember { mutableFloatStateOf(0f) }
     var rotation by remember { mutableFloatStateOf(0f) }
     var inverted by remember { mutableStateOf(false) }
     var preview by remember { mutableStateOf<Bitmap?>(null) }
     var saving by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
+    var savedUri by remember { mutableStateOf<Uri?>(null) }
 
     // Carica prima una versione piccola (veloce) e poi una più grande (anteprima nitida).
     LaunchedEffect(sourceUri) {
@@ -86,7 +111,7 @@ fun TinyPlanetScreen(sourceUri: Uri, onClose: () -> Unit) {
         var sharpDone = false
         var idle = 0
         while (isActive) {
-            val p = PlanetParams(size, squash, rotation, inverted)
+            val p = PlanetParams(planetSize, squash, rotation, inverted)
             if (p != last) {
                 preview = withContext(Dispatchers.Default) {
                     TinyPlanet.render(low, 560, p.size, p.squash, p.rotation, p.inverted)
@@ -108,150 +133,217 @@ fun TinyPlanetScreen(sourceUri: Uri, onClose: () -> Unit) {
         }
     }
 
+    fun save() {
+        saving = true
+        savedUri = null
+        message = ""
+        val p = PlanetParams(planetSize, squash, rotation, inverted)
+        scope.launch {
+            withContext(Dispatchers.Default) {
+                try {
+                    // Sfera alla massima risoluzione possibile.
+                    val big = try {
+                        TinyPlanet.loadSource(context, sourceUri, 8192)
+                    } catch (e: OutOfMemoryError) {
+                        null
+                    } ?: TinyPlanet.loadSource(context, sourceUri, 4096)
+                    if (big == null) {
+                        message = Lang.t("Impossibile leggere la sfera.", "Could not read the sphere.")
+                    } else {
+                        val bmp = TinyPlanet.render(big, 3000, p.size, p.squash, p.rotation, p.inverted)
+                        val uri = PhotosphereWriter.saveBitmapJpeg(context, bmp, "PLANET", 92)
+                        bmp.recycle()
+                        savedUri = uri
+                        message = Lang.t(
+                            "Salvato in ${PhotosphereWriter.GALLERY_DIR}",
+                            "Saved to ${PhotosphereWriter.GALLERY_DIR}"
+                        )
+                    }
+                } catch (e: Throwable) {
+                    Log.e(TAG_TP, "Salvataggio del pianeta fallito", e)
+                    message = Lang.t("Errore: ${e.message}", "Error: ${e.message}")
+                }
+            }
+            saving = false
+        }
+    }
+
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    // Il pianeta (quadrato). In verticale occupa tutta la larghezza, in orizzontale tutta l'altezza.
+    // Titolo con la freccia per tornare indietro.
+    @Composable
+    fun Header() {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            SideButton(
+                icon = AppIcon.BACK,
+                description = Lang.t("Indietro", "Back"),
+                onClick = onClose,
+                size = 50.dp
+            )
+            Spacer(Modifier.width(14.dp))
+            Text("Tiny Planet", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+
+    // Il pianeta (quadrato). Si può toccare: un dito lo gira, due dita lo ingrandiscono o lo girano.
     @Composable
     fun PlanetPicture(mod: Modifier) {
         val p = preview
-        if (p != null) {
-            Image(bitmap = p.asImageBitmap(), contentDescription = null, modifier = mod)
-        } else {
-            Box(modifier = mod, contentAlignment = Alignment.Center) {
-                Text(Lang.t("Caricamento…", "Loading…"), color = Color.White)
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = mod
+                .clip(RoundedCornerShape(28.dp))
+                .background(AppPanel)
+                .pointerInput(Unit) {
+                    detectTransformGestures { centroid, pan, zoom, twist ->
+                        planetSize = (planetSize * zoom).coerceIn(SIZE_RANGE)
+                        var clockwise = twist
+                        if (twist == 0f && zoom == 1f) {
+                            // Un dito solo: conta quanto si è spostato intorno al centro del pianeta.
+                            val cx = this.size.width / 2f
+                            val cy = this.size.height / 2f
+                            val nx = centroid.x - cx
+                            val ny = centroid.y - cy
+                            val ox = nx - pan.x
+                            val oy = ny - pan.y
+                            val minR = this.size.width * 0.08f
+                            if (hypot(nx, ny) > minR && hypot(ox, oy) > minR) {
+                                clockwise = wrapDeg(
+                                    Math.toDegrees((atan2(ny, nx) - atan2(oy, ox)).toDouble()).toFloat()
+                                )
+                            }
+                        }
+                        // Nel pianeta con la terra al centro la rotazione cresce in senso antiorario.
+                        rotation = wrapDeg(if (inverted) rotation + clockwise else rotation - clockwise)
+                    }
+                }
+        ) {
+            if (p != null) {
+                Image(
+                    bitmap = remember(p) { p.asImageBitmap() },
+                    contentDescription = Lang.t("Anteprima del pianeta", "Planet preview"),
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Text(Lang.t("Caricamento…", "Loading…"), color = AppTextSoft, fontSize = 16.sp)
             }
         }
     }
 
-    // Cursori, interruttore, pulsanti e messaggi.
+    @Composable
+    fun PlanetSlider(name: String, value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) {
+        Text(
+            name,
+            color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Slider(value = value, onValueChange = onChange, valueRange = range)
+    }
+
     @Composable
     fun Controls() {
-        Text(Lang.t("Dimensione del pianeta", "Planet size"), color = Color.White, fontSize = 14.sp)
-        Slider(value = size, onValueChange = { size = it }, valueRange = 0.25f..0.9f)
+        ChoiceSwitch(
+            options = listOf(
+                Lang.t("Terra al centro", "Ground inside"),
+                Lang.t("Cielo al centro", "Sky inside")
+            ),
+            selected = if (inverted) 1 else 0,
+            onSelect = { inverted = it == 1 }
+        )
+        Spacer(Modifier.height(14.dp))
+        PlanetSlider(Lang.t("Dimensione", "Size"), planetSize, SIZE_RANGE) { planetSize = it }
+        PlanetSlider(Lang.t("Rotazione", "Rotation"), rotation, -180f..180f) { rotation = it }
+        PlanetSlider(Lang.t("Compressione esterna", "Outer compression"), squash, 0f..1f) { squash = it }
+    }
 
-        Text(Lang.t("Compressione esterna", "Outer compression"), color = Color.White, fontSize = 14.sp)
-        Slider(value = squash, onValueChange = { squash = it }, valueRange = 0f..1f)
-
-        Text(Lang.t("Rotazione", "Rotation"), color = Color.White, fontSize = 14.sp)
-        Slider(value = rotation, onValueChange = { rotation = it }, valueRange = -180f..180f)
-
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Switch(checked = inverted, onCheckedChange = { inverted = it })
-            Spacer(Modifier.width(12.dp))
-            Text(
-                Lang.t("Pianeta invertito (cielo al centro)", "Inverted planet (sky in the center)"),
-                color = Color.White, fontSize = 14.sp
-            )
-        }
-
-        Spacer(Modifier.height(16.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            Button(onClick = onClose) { Text(Lang.t("Indietro", "Back")) }
-            Button(
-                enabled = !saving && srcLow != null,
-                onClick = {
-                    saving = true
-                    message = Lang.t("Salvataggio in corso…", "Saving…")
-                    val sz = size
-                    val sq = squash
-                    val rot = rotation
-                    val inv = inverted
-                    scope.launch {
-                        val result = withContext(Dispatchers.Default) {
-                            try {
-                                // Sfera alla massima risoluzione possibile.
-                                val big = try {
-                                    TinyPlanet.loadSource(context, sourceUri, 8192)
-                                } catch (e: OutOfMemoryError) {
-                                    null
-                                } ?: TinyPlanet.loadSource(context, sourceUri, 4096)
-                                if (big == null) {
-                                    Lang.t("Impossibile leggere la sfera.", "Could not read the sphere.")
-                                } else {
-                                    val bmp = TinyPlanet.render(big, 3000, sz, sq, rot, inv)
-                                    PhotosphereWriter.saveBitmapJpeg(context, bmp, "PLANET", 92)
-                                    bmp.recycle()
-                                    Lang.t(
-                                        "Salvato in ${PhotosphereWriter.GALLERY_DIR}",
-                                        "Saved to ${PhotosphereWriter.GALLERY_DIR}"
-                                    )
-                                }
-                            } catch (e: Throwable) {
-                                Log.e(TAG_TP, "Salvataggio del pianeta fallito", e)
-                                Lang.t("Errore: ${e.message}", "Error: ${e.message}")
-                            }
-                        }
-                        message = result
-                        saving = false
-                    }
-                }
-            ) { Text(Lang.t("Salva", "Save")) }
-        }
+    // Esito e pulsanti, sempre visibili in basso.
+    @Composable
+    fun SaveArea() {
+        val done = savedUri
         if (message.isNotEmpty()) {
-            Spacer(Modifier.height(12.dp))
             Text(
                 message,
-                color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp, textAlign = TextAlign.Center
+                color = if (done != null) AppTextSoft else AppHint,
+                fontSize = 15.sp, textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (done != null) {
+                SecondaryButton(
+                    Lang.t("Guarda", "View"),
+                    onClick = { onOpen(done) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            PrimaryButton(
+                if (saving) Lang.t("Salvataggio…", "Saving…") else Lang.t("Salva", "Save"),
+                onClick = { save() },
+                modifier = Modifier.weight(1f),
+                enabled = !saving && srcLow != null
             )
         }
     }
 
-    val frame = Modifier
-        .fillMaxSize()
-        .background(Color(0xFF101010))
-        .statusBarsPadding()
-        .navigationBarsPadding()
+    val frame = Modifier.fillMaxSize().background(AppNight).blockTouches().safeDrawingPadding()
 
     if (failed) {
-        Column(
-            modifier = frame.padding(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            Text("Tiny Planet", color = Color.White, fontSize = 22.sp)
-            Spacer(Modifier.height(12.dp))
-            Text(
-                Lang.t(
-                    "Serve una sfera completa con proporzioni 2:1 (come quelle create da questa app).",
-                    "A full sphere with 2:1 proportions is needed (like the ones created by this app)."
-                ),
-                color = Color(0xFFFFC107), textAlign = TextAlign.Center
-            )
-            Spacer(Modifier.height(16.dp))
-            Button(onClick = onClose) { Text(Lang.t("Indietro", "Back")) }
+        Column(modifier = frame.padding(16.dp)) {
+            Header()
+            Column(
+                modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    Lang.t("Questa immagine non va bene", "This image will not work"),
+                    color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    Lang.t(
+                        "Serve una sfera completa, con proporzioni 2:1. Le sfere parziali vengono ritagliate e non bastano.",
+                        "A full sphere with 2:1 proportions is needed. Partial spheres are cropped, so they are not enough."
+                    ),
+                    color = AppHint, fontSize = 16.sp, textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(20.dp))
+                PrimaryButton(
+                    Lang.t("Scegli un'altra sfera", "Choose another sphere"),
+                    onClick = onPickAnother,
+                    modifier = Modifier.widthIn(max = 420.dp)
+                )
+            }
         }
     } else if (landscape) {
         // Orizzontale: pianeta a sinistra (quadrato, alto quanto lo schermo), comandi a destra.
         Row(
             modifier = frame.padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-            verticalAlignment = Alignment.CenterVertically
+            horizontalArrangement = Arrangement.spacedBy(20.dp)
         ) {
             PlanetPicture(Modifier.fillMaxHeight().aspectRatio(1f))
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .verticalScroll(rememberScrollState()),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text("Tiny Planet", color = Color.White, fontSize = 20.sp)
-                Spacer(Modifier.height(8.dp))
-                Controls()
+            Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                Header()
+                Spacer(Modifier.height(10.dp))
+                Column(
+                    modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) { Controls() }
+                SaveArea()
             }
         }
     } else {
-        Column(
-            modifier = frame
-                .padding(16.dp)
-                .verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Text("Tiny Planet", color = Color.White, fontSize = 22.sp)
-            Spacer(Modifier.height(12.dp))
+        Column(modifier = frame.padding(16.dp)) {
+            Header()
+            Spacer(Modifier.height(14.dp))
             PlanetPicture(Modifier.fillMaxWidth().aspectRatio(1f))
-            Spacer(Modifier.height(12.dp))
-            Controls()
+            Spacer(Modifier.height(14.dp))
+            Column(
+                modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) { Controls() }
+            SaveArea()
         }
     }
 }

@@ -3,6 +3,7 @@ package org.myphotosphere.app
 import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.ContentUris
 import android.content.pm.ActivityInfo
 import android.hardware.display.DisplayManager
 import android.view.Surface
@@ -14,8 +15,13 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix as AndroidMatrix
 import android.graphics.Paint as AndroidPaint
 import android.hardware.camera2.CaptureRequest
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.net.Uri
+import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.Log
+import android.util.Size as AndroidSize
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -35,26 +41,27 @@ import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -63,10 +70,20 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.myphotosphere.app.ui.theme.AppGold
+import org.myphotosphere.app.ui.theme.AppGreen
+import org.myphotosphere.app.ui.theme.AppGreenLight
+import org.myphotosphere.app.ui.theme.AppHint
+import org.myphotosphere.app.ui.theme.AppNight
+import org.myphotosphere.app.ui.theme.AppNightMid
+import org.myphotosphere.app.ui.theme.AppNightTop
+import org.myphotosphere.app.ui.theme.AppRed
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -85,6 +102,17 @@ private const val SNAP_DEG = 5f
 private const val MAX_SPEED_DEG_S = 15f
 private const val HOLD_SECONDS = 0.6f
 
+// Se al momento dell'esposizione il telefono è più lontano di così dal bersaglio, lo scatto non vale
+// e va rifatto (altrimenti resterebbe un buco nella sfera).
+private const val MISS_DEG = 12f
+
+// Se per più di questo tempo non arrivano dati dal sensore di movimento, la cattura si ferma.
+private const val STALL_MS = 500L
+// Dopo la ripresa del sensore aspetto ancora un po' prima di permettere nuovi scatti.
+private const val RESUME_GRACE_MS = 1000L
+// Se alla ripresa l'orientamento è cambiato di più di così, avviso che il riferimento potrebbe essersi spostato.
+private const val JUMP_WARN_DEG = 20f
+
 // Sovrapposizione prevista tra scatti vicini (con il campo visivo calibrato).
 private const val OVERLAP = 0.30f
 
@@ -97,10 +125,6 @@ private const val PREVIEW_FRACTION_LAND_H = 0.41f
 private const val LEVEL_GREEN_DEG = 3f
 private const val LEVEL_YELLOW_DEG = 8f
 
-private val COLOR_GREEN = Color(0xFF4CAF50)
-private val COLOR_YELLOW = Color(0xFFFFC107)
-private val COLOR_RED = Color(0xFFF44336)
-
 private enum class Stato { PRONTO, ACQUISIZIONE, ELABORAZIONE, RISULTATO }
 
 private class Tracking {
@@ -111,6 +135,8 @@ private class Tracking {
     var holdSeconds = 0f
     var busy = false
     var latest: FloatArray? = null
+    var lastEventMs = 0L
+    var resumeUntilMs = 0L
 
     fun reset() {
         holdSeconds = 0f
@@ -168,9 +194,92 @@ private fun computeTiltDeg(r: FloatArray): Float? {
 }
 
 private fun levelColor(absDeg: Float): Color = when {
-    absDeg <= LEVEL_GREEN_DEG -> COLOR_GREEN
-    absDeg <= LEVEL_YELLOW_DEG -> COLOR_YELLOW
-    else -> COLOR_RED
+    absDeg <= LEVEL_GREEN_DEG -> AppGreenLight
+    absDeg <= LEVEL_YELLOW_DEG -> AppGold
+    else -> AppRed
+}
+
+// ---- Griglia sferica: le direzioni non cambiano mai, quindi si calcolano una volta sola ----
+// Ogni linea è una sequenza di punti x,y,z.
+private const val GRID_STEP_DEG = 15
+
+private fun gridPoint(lonDeg: Int, latDeg: Int): List<Float> {
+    val lo = Math.toRadians(lonDeg.toDouble())
+    val la = Math.toRadians(latDeg.toDouble())
+    return listOf(
+        (cos(la) * sin(lo)).toFloat(),
+        (cos(la) * cos(lo)).toFloat(),
+        sin(la).toFloat()
+    )
+}
+
+private val GRID_HORIZON: FloatArray by lazy {
+    (0..360 step 5).flatMap { gridPoint(it, 0) }.toFloatArray()
+}
+
+private val GRID_LINES: List<FloatArray> by lazy {
+    val lines = mutableListOf<FloatArray>()
+    // Meridiani: solo quelli principali arrivano fino ai poli, per non affollarli.
+    for (lon in 0 until 360 step GRID_STEP_DEG) {
+        val lim = if (lon % 90 == 0) 90 else 75
+        lines.add((-lim..lim step 5).flatMap { gridPoint(lon, it) }.toFloatArray())
+    }
+    // Paralleli (l'orizzonte è a parte, più evidente)
+    for (lat in -75..75 step GRID_STEP_DEG) {
+        if (lat != 0) lines.add((0..360 step 5).flatMap { gridPoint(it, lat) }.toFloatArray())
+    }
+    lines
+}
+
+private fun strokePaint(color: Color) = AndroidPaint().apply {
+    isAntiAlias = true
+    style = AndroidPaint.Style.STROKE
+    strokeCap = AndroidPaint.Cap.ROUND
+    this.color = color.toArgb()
+}
+
+// Ultima sfera salvata dall'app (indirizzo e miniatura), per il pulsante accanto all'otturatore.
+private class LastSphere(val uri: Uri, val thumb: Bitmap)
+
+// L'app può leggere senza permessi le immagini che ha creato lei stessa.
+private fun findLastSphere(context: Context): LastSphere? {
+    return try {
+        val images = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val id = context.contentResolver.query(
+            images,
+            arrayOf(MediaStore.Images.Media._ID),
+            "${MediaStore.Images.Media.RELATIVE_PATH} = ? AND ${MediaStore.Images.Media.DISPLAY_NAME} LIKE ?",
+            arrayOf("${PhotosphereWriter.GALLERY_DIR}/", "PANO%"),
+            "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        )?.use { c -> if (c.moveToFirst()) c.getLong(0) else null } ?: return null
+        val uri = ContentUris.withAppendedId(images, id)
+        LastSphere(uri, context.contentResolver.loadThumbnail(uri, AndroidSize(512, 256), null))
+    } catch (e: Exception) {
+        Log.w(TAG, "Ultima sfera non trovata", e)
+        null
+    }
+}
+
+// Gradi di inclinazione, sotto il mirino. Sta in una funzione a parte così si ridisegna solo il numero.
+@Composable
+private fun LevelPill(tilt: () -> Float?, modifier: Modifier = Modifier) {
+    val currentTilt by rememberUpdatedState(tilt)
+    val degrees by remember { derivedStateOf { currentTilt()?.let { abs(it).roundToInt() } } }
+    val d = degrees ?: return
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .background(AppNight.copy(alpha = 0.86f), RoundedCornerShape(16.dp))
+            .defaultMinSize(minWidth = 60.dp, minHeight = 32.dp)
+    ) {
+        Text(
+            text = "$d°",
+            color = levelColor(d.toFloat()),
+            fontSize = 21.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(start = 4.dp)
+        )
+    }
 }
 
 // Piccola immagine (miniatura) da un JPEG in memoria, già raddrizzata.
@@ -218,17 +327,45 @@ fun CameraScreen() {
         ActivityResultContracts.RequestPermission()
     ) { granted -> hasPermission = granted }
 
+    // La prima volta si apre il tutorial, che chiede anche il permesso della fotocamera.
+    var firstTutorial by remember { mutableStateOf(!Options.tutorialSeen(context)) }
+    // Tutorial riaperto dalle Opzioni.
+    var reviewTutorial by remember { mutableStateOf(false) }
+
     LaunchedEffect(Unit) {
-        if (!hasPermission) permissionLauncher.launch(Manifest.permission.CAMERA)
+        if (!hasPermission && !firstTutorial) permissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    if (firstTutorial) {
+        TutorialScreen(
+            review = false,
+            hasCamera = hasPermission,
+            onCameraResult = { hasPermission = it },
+            onFinish = {
+                Options.saveTutorialSeen(context)
+                firstTutorial = false
+            }
+        )
+        return
     }
 
     if (hasPermission) {
-        CameraContent()
+        Box(modifier = Modifier.fillMaxSize()) {
+            CameraContent(onShowTutorial = { reviewTutorial = true })
+            if (reviewTutorial) {
+                TutorialScreen(
+                    review = true,
+                    hasCamera = true,
+                    onCameraResult = {},
+                    onFinish = { reviewTutorial = false }
+                )
+            }
+        }
     } else {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black)
+                .background(AppNight)
                 .padding(24.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
@@ -238,7 +375,7 @@ fun CameraScreen() {
                     "Per scattare serve il permesso di usare la fotocamera.",
                     "The camera permission is needed to take photos."
                 ),
-                color = Color.White
+                color = Color.White, fontSize = 17.sp, textAlign = TextAlign.Center
             )
             Button(
                 onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
@@ -251,7 +388,7 @@ fun CameraScreen() {
 }
 
 @Composable
-private fun CameraContent() {
+private fun CameraContent(onShowTutorial: () -> Unit) {
     val context = LocalContext.current
     val lifecycleOwner = context as LifecycleOwner
     val scope = rememberCoroutineScope()
@@ -329,6 +466,8 @@ private fun CameraContent() {
     var aimTargetId by remember { mutableIntStateOf(-1) }
     var holdProgress by remember { mutableFloatStateOf(0f) }
     var speedDeg by remember { mutableFloatStateOf(0f) }
+    var sensorStalled by remember { mutableStateOf(false) }
+    var jumpDeg by remember { mutableFloatStateOf(0f) }
     var sessionDir by remember { mutableStateOf<File?>(null) }
     var lastSession by remember { mutableStateOf<File?>(findLastSession(context)) }
     var cameraControl by remember { mutableStateOf<CameraControl?>(null) }
@@ -337,10 +476,25 @@ private fun CameraContent() {
     var resultText by remember { mutableStateOf("") }
     var resultUri by remember { mutableStateOf<Uri?>(null) }
     var resultIsError by remember { mutableStateOf(false) }
-    var showDetails by remember { mutableStateOf(false) }
     var showOptions by remember { mutableStateOf(false) }
     var tinyUri by remember { mutableStateOf<Uri?>(null) }
+    var lastSphere by remember { mutableStateOf<LastSphere?>(null) }
     val tracking = remember { Tracking() }
+
+    // Suoni dopo lo scatto: bip breve = scatto buono, doppio bip grave = fuori bersaglio.
+    val tone = remember {
+        try { ToneGenerator(AudioManager.STREAM_MUSIC, 80) } catch (e: Exception) { null }
+    }
+    DisposableEffect(Unit) { onDispose { tone?.release() } }
+    fun beep(good: Boolean) {
+        if (!Options.shotSounds(context)) return
+        try {
+            if (good) tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+            else tone?.startTone(ToneGenerator.TONE_PROP_NACK, 400)
+        } catch (e: Exception) {
+            Log.w(TAG, "Suono non riprodotto", e)
+        }
+    }
 
     // Scelta di una sfera dalla galleria, per il Tiny Planet.
     val pickLauncher = rememberLauncherForActivityResult(
@@ -355,7 +509,6 @@ private fun CameraContent() {
         scope.launch { setExposureLock(cameraControl, false) }
         stato = Stato.ELABORAZIONE
         progress = 0f
-        showDetails = false
 
         scope.launch {
             // Se uno scatto è ancora in corso di scrittura, aspetto.
@@ -408,6 +561,25 @@ private fun CameraContent() {
                     val used = screenMatrix(exposureMatrix ?: requestCopy, dispRot)
                     val source = if (exposureMatrix != null) "esposizione" else "richiesta"
 
+                    // Controllo: dove puntava davvero il telefono quando è stata scattata la foto?
+                    val missDeg = if (exposureMatrix != null)
+                        angleBetweenDeg(Vec3(-used[2], -used[5], -used[8]), target.direction)
+                    else 0f
+                    if (missDeg > MISS_DEG) {
+                        captured = captured - target.id
+                        tracking.busy = false
+                        beep(false)
+                        Toast.makeText(
+                            context,
+                            Lang.t(
+                                "Fuori bersaglio di ${missDeg.roundToInt()}°: rifai questo cerchio",
+                                "Off target by ${missDeg.roundToInt()}°: aim at this circle again"
+                            ),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return
+                    }
+
                     scope.launch {
                         var ok = true
                         var thumbBmp: Bitmap? = null
@@ -442,6 +614,8 @@ private fun CameraContent() {
                         } else {
                             val tb = thumbBmp
                             if (tb != null) thumbs = thumbs + ShotThumb(tb, used, target.id)
+                            beep(true)
+                            jumpDeg = 0f
                             if (stato == Stato.ACQUISIZIONE && captured.size >= targets.size) {
                                 startStitching()
                             }
@@ -508,6 +682,19 @@ private fun CameraContent() {
         val up = Vec3(r[1], r[4], r[7])
         val tr = tracking
 
+        // Controllo del sensore: se si era fermato, ora è ripartito.
+        val nowMs = SystemClock.elapsedRealtime()
+        tr.lastEventMs = nowMs
+        if (sensorStalled) {
+            val before = tr.lastForward
+            val jump = if (before != null) angleBetweenDeg(forward, before) else 0f
+            sensorStalled = false
+            tr.holdSeconds = 0f
+            holdProgress = 0f
+            tr.resumeUntilMs = nowMs + RESUME_GRACE_MS
+            jumpDeg = if (jump > JUMP_WARN_DEG) jump else 0f
+        }
+
         var dt = 0f
         val lastF = tr.lastForward
         val lastU = tr.lastUp
@@ -537,7 +724,7 @@ private fun CameraContent() {
         }
         aimTargetId = best?.id ?: -1
 
-        if (best == null || tr.busy) {
+        if (best == null || tr.busy || sensorStalled || nowMs < tr.resumeUntilMs) {
             tr.holdSeconds = 0f
             holdProgress = 0f
             return
@@ -635,6 +822,25 @@ private fun CameraContent() {
         OrientationTracker(context) { r, ts -> processFrame(r, ts) }
     }
 
+    // Guardiano del sensore: durante la cattura, se non arrivano più dati per un po', metto in pausa.
+    LaunchedEffect(stato) {
+        if (stato == Stato.ACQUISIZIONE) {
+            tracking.lastEventMs = SystemClock.elapsedRealtime()
+            while (true) {
+                delay(100)
+                if (!sensorStalled && SystemClock.elapsedRealtime() - tracking.lastEventMs > STALL_MS) {
+                    sensorStalled = true
+                    tracking.holdSeconds = 0f
+                    holdProgress = 0f
+                    beep(false)
+                }
+            }
+        } else {
+            sensorStalled = false
+            jumpDeg = 0f
+        }
+    }
+
     DisposableEffect(Unit) {
         tracker.start()
         onDispose { tracker.stop() }
@@ -657,16 +863,71 @@ private fun CameraContent() {
         cameraControl = camera.cameraControl
     }
 
-    // Il tasto "indietro" chiude le schermate aperte sopra l'anteprima.
-    BackHandler(enabled = showOptions || tinyUri != null) {
-        if (showOptions) showOptions = false else tinyUri = null
+    // Miniatura dell'ultima sfera: si aggiorna ogni volta che torni alla schermata iniziale o all'app.
+    LaunchedEffect(stato) {
+        if (stato == Stato.PRONTO) {
+            lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                lastSphere = withContext(Dispatchers.IO) { findLastSphere(context) }
+            }
+        }
     }
 
+    // Apre una sfera con l'app Foto (o un'altra app scelta dall'utente).
+    fun openSphere(uri: Uri) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "image/jpeg")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            Log.w(TAG, "Impossibile aprire l'immagine", e)
+            Toast.makeText(
+                context,
+                Lang.t("Nessuna app per aprire l'immagine", "No app available to open the image"),
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    // Il tasto "indietro" chiude le schermate aperte sopra l'anteprima.
+    // Durante la cattura chiede conferma; durante la cucitura non fa uscire; dal risultato torna all'inizio.
+    BackHandler(enabled = showOptions || tinyUri != null || stato != Stato.PRONTO) {
+        when {
+            showOptions -> showOptions = false
+            tinyUri != null -> tinyUri = null
+            stato == Stato.ACQUISIZIONE -> showCancelDialog = true
+            stato == Stato.RISULTATO -> resetToReady(deleteFiles = false)
+            else -> Toast.makeText(
+                context,
+                Lang.t("Attendi: la sfera è quasi pronta", "Please wait: the sphere is almost ready"),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    // Pennelli riutilizzati a ogni disegno (crearne di nuovi ogni volta rallenterebbe).
+    val gridPaint = remember { strokePaint(Color(0xFFBAD4F0).copy(alpha = 0.34f)) }
+    val horizonPaint = remember { strokePaint(Color.White.copy(alpha = 0.8f)) }
+    val thumbEdgePaint = remember { strokePaint(Color.White.copy(alpha = 0.35f)) }
+    val thumbPaint = remember {
+        AndroidPaint().apply {
+            isFilterBitmap = true
+            alpha = 235
+        }
+    }
+    val guiding = stato == Stato.PRONTO || stato == Stato.ACQUISIZIONE
+
     // ---------- Interfaccia ----------
-    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(AppNightTop, AppNightMid, AppNight)))
+    ) {
 
         // 1) Griglia sferica e miniature degli scatti già fatti (sotto l'anteprima)
         Canvas(modifier = Modifier.fillMaxSize()) {
+            // Durante la cucitura e il risultato non si vede: non spreco potenza a disegnarla.
+            if (!guiding) return@Canvas
             val w = size.width
             val h = size.height
             val cx = w / 2f
@@ -692,63 +953,41 @@ private fun CameraContent() {
                 return true
             }
 
-            val gridColor = Color.White.copy(alpha = 0.38f)
-            val horizonColor = Color.White.copy(alpha = 0.7f)
-            val gw = 1.5f.dp.toPx()
-
-            // Meridiani ogni 30°
-            for (lonDeg in 0 until 360 step 30) {
-                val lo = Math.toRadians(lonDeg.toDouble())
-                val sl = sin(lo).toFloat()
-                val cl = cos(lo).toFloat()
+            // Disegna una linea della griglia, saltando i tratti dietro di noi.
+            fun drawSphereLine(canvas: android.graphics.Canvas, pts: FloatArray, paint: AndroidPaint) {
+                val seg = FloatArray(pts.size / 3 * 4)
+                var n = 0
                 var prev = false
                 var px = 0f
                 var py = 0f
-                var latDeg = -85
-                while (latDeg <= 85) {
-                    val la = Math.toRadians(latDeg.toDouble())
-                    val ca = cos(la).toFloat()
-                    val sa = sin(la).toFloat()
-                    val ok = proj(ca * sl, ca * cl, sa)
+                var i = 0
+                while (i < pts.size) {
+                    val ok = proj(pts[i], pts[i + 1], pts[i + 2])
                     if (ok && prev) {
-                        drawLine(gridColor, Offset(px, py), Offset(pt[0], pt[1]), strokeWidth = gw)
+                        seg[n] = px
+                        seg[n + 1] = py
+                        seg[n + 2] = pt[0]
+                        seg[n + 3] = pt[1]
+                        n += 4
                     }
                     prev = ok
                     px = pt[0]
                     py = pt[1]
-                    latDeg += 5
+                    i += 3
                 }
+                if (n > 0) canvas.drawLines(seg, 0, n, paint)
             }
-            // Paralleli ogni 30° (l'orizzonte è più evidente)
-            for (latDeg in -60..60 step 30) {
-                val la = Math.toRadians(latDeg.toDouble())
-                val ca = cos(la).toFloat()
-                val sa = sin(la).toFloat()
-                val color = if (latDeg == 0) horizonColor else gridColor
-                val width = if (latDeg == 0) gw * 1.6f else gw
-                var prev = false
-                var px = 0f
-                var py = 0f
-                var lonDeg = 0
-                while (lonDeg <= 360) {
-                    val lo = Math.toRadians(lonDeg.toDouble())
-                    val ok = proj(ca * sin(lo).toFloat(), ca * cos(lo).toFloat(), sa)
-                    if (ok && prev) {
-                        drawLine(color, Offset(px, py), Offset(pt[0], pt[1]), strokeWidth = width)
-                    }
-                    prev = ok
-                    px = pt[0]
-                    py = pt[1]
-                    lonDeg += 5
-                }
+
+            gridPaint.strokeWidth = 1.2f.dp.toPx()
+            horizonPaint.strokeWidth = 2.2f.dp.toPx()
+            thumbEdgePaint.strokeWidth = 1.dp.toPx()
+            drawIntoCanvas { canvas ->
+                for (line in GRID_LINES) drawSphereLine(canvas.nativeCanvas, line, gridPaint)
+                drawSphereLine(canvas.nativeCanvas, GRID_HORIZON, horizonPaint)
             }
 
             // Miniature degli scatti già fatti, disegnate in prospettiva nella loro posizione.
             if (thumbs.isNotEmpty()) {
-                val paint = AndroidPaint().apply {
-                    isFilterBitmap = true
-                    alpha = 235
-                }
                 val matrix = AndroidMatrix()
                 val srcPts = FloatArray(8)
                 val dstPts = FloatArray(8)
@@ -781,7 +1020,16 @@ private fun CameraContent() {
                         srcPts[4] = bw; srcPts[5] = bh
                         srcPts[6] = 0f; srcPts[7] = bh
                         matrix.setPolyToPoly(srcPts, 0, dstPts, 0, 4)
-                        canvas.nativeCanvas.drawBitmap(t.bmp, matrix, paint)
+                        canvas.nativeCanvas.drawBitmap(t.bmp, matrix, thumbPaint)
+                        // Bordo sottile, per distinguere gli scatti vicini
+                        for (k in 0 until 4) {
+                            val j = (k + 1) % 4
+                            canvas.nativeCanvas.drawLine(
+                                dstPts[2 * k], dstPts[2 * k + 1],
+                                dstPts[2 * j], dstPts[2 * j + 1],
+                                thumbEdgePaint
+                            )
+                        }
                     }
                 }
             }
@@ -796,11 +1044,14 @@ private fun CameraContent() {
                     if (landscape) Modifier.fillMaxHeight(PREVIEW_FRACTION_LAND_H).aspectRatio(4f / 3f)
                     else Modifier.fillMaxWidth(PREVIEW_FRACTION).aspectRatio(3f / 4f)
                 )
-                .border(1.dp, Color.White.copy(alpha = 0.5f))
+                .clip(RoundedCornerShape(10.dp))
+                .border(2.5f.dp, Color.White, RoundedCornerShape(10.dp))
         )
 
         // 3) Mirino, livella e bersagli (sopra l'anteprima)
         Canvas(modifier = Modifier.fillMaxSize()) {
+            // Durante la cucitura e il risultato non si vede: non spreco potenza a disegnarla.
+            if (!guiding) return@Canvas
             val w = size.width
             val h = size.height
             val cx = w / 2f
@@ -814,59 +1065,16 @@ private fun CameraContent() {
             val upV = Vec3(r[1], r[4], r[7])
             val fwd = Vec3(-r[2], -r[5], -r[8])
 
-            val guiding = stato == Stato.PRONTO || stato == Stato.ACQUISIZIONE
+            val aim = if (stato == Stato.ACQUISIZIONE) targets.firstOrNull { it.id == aimTargetId } else null
 
-            if (guiding) {
-                val ringColor = if (speedDeg > MAX_SPEED_DEG_S) COLOR_RED else Color.White
-                drawCircle(
-                    color = ringColor,
-                    radius = 16.dp.toPx(),
-                    center = Offset(cx, cy),
-                    style = Stroke(width = 2.dp.toPx())
-                )
-                drawCircle(color = ringColor, radius = 2.dp.toPx(), center = Offset(cx, cy))
-
-                val nh = sqrt(fwd.x * fwd.x + fwd.y * fwd.y)
-                if (nh > 0.3f) {
-                    val hr = (fwd.y * right.x - fwd.x * right.y) / nh
-                    val hu = (fwd.y * upV.x - fwd.x * upV.y) / nh
-                    val tiltAbs = abs(Math.toDegrees(atan2(hu.toDouble(), hr.toDouble())).toFloat())
-                    val lvColor = levelColor(tiltAbs)
-
-                    // Le misure della livella seguono le dimensioni del rettangolo dell'anteprima.
-                    val gap = 22.dp.toPx()
-                    val len = rectW * 0.45f
-                    val tick = rectW * 0.12f
-
-                    drawLine(
-                        color = Color.White.copy(alpha = 0.7f),
-                        start = Offset(cx - len - tick, cy),
-                        end = Offset(cx - len, cy),
-                        strokeWidth = 3.dp.toPx()
-                    )
-                    drawLine(
-                        color = Color.White.copy(alpha = 0.7f),
-                        start = Offset(cx + len, cy),
-                        end = Offset(cx + len + tick, cy),
-                        strokeWidth = 3.dp.toPx()
-                    )
-                    drawLine(
-                        color = lvColor,
-                        start = Offset(cx - hr * gap, cy + hu * gap),
-                        end = Offset(cx - hr * len, cy + hu * len),
-                        strokeWidth = 4.dp.toPx()
-                    )
-                    drawLine(
-                        color = lvColor,
-                        start = Offset(cx + hr * gap, cy - hu * gap),
-                        end = Offset(cx + hr * len, cy - hu * len),
-                        strokeWidth = 4.dp.toPx()
-                    )
-                }
-            }
-
+            // Cerchi dei bersagli
             if (stato == Stato.ACQUISIZIONE) {
-                var aimOnScreen = false
+                // Zona in cui il prossimo cerchio si vede bene, senza finire sotto pulsanti e contatore.
+                val margin = 24.dp.toPx()
+                val safeTop = if (landscape) margin else 120.dp.toPx()
+                val safeRight = if (landscape) w - 150.dp.toPx() else w - margin
+                val safeBottom = if (landscape) h - margin else h - 200.dp.toPx()
+                var aimVisible = false
 
                 for (t in targets) {
                     val d = t.direction
@@ -875,333 +1083,318 @@ private fun CameraContent() {
                     val sx = cx + d.dot(right) / zc * fx
                     val sy = cy - d.dot(upV) / zc * fx
                     if (sx < -40f || sx > w + 40f || sy < -40f || sy > h + 40f) continue
+                    val c = Offset(sx, sy)
 
                     if (t.id in captured) {
-                        // Scatto fatto: punto verde con bordo bianco. Il primo (l'orizzonte di partenza)
+                        // Scatto fatto: punto verde con la spunta. Il primo (l'orizzonte di partenza)
                         // è più grande, così resta sempre ben riconoscibile.
-                        val rr = if (t.id == 0) 15.dp.toPx() else 10.dp.toPx()
-                        drawCircle(color = COLOR_GREEN, radius = rr, center = Offset(sx, sy))
-                        drawCircle(
-                            color = Color.White,
-                            radius = rr,
-                            center = Offset(sx, sy),
-                            style = Stroke(width = 1.5f.dp.toPx())
+                        val rr = if (t.id == 0) 14.dp.toPx() else 10.dp.toPx()
+                        drawCircle(color = AppGreen, radius = rr, center = c)
+                        drawCircle(color = Color.White, radius = rr, center = c, style = Stroke(width = 2.dp.toPx()))
+                        val check = Path().apply {
+                            moveTo(sx - rr * 0.42f, sy + rr * 0.05f)
+                            lineTo(sx - rr * 0.1f, sy + rr * 0.37f)
+                            lineTo(sx + rr * 0.45f, sy - rr * 0.32f)
+                        }
+                        drawPath(
+                            check, Color.White,
+                            style = Stroke(width = rr * 0.26f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                         )
                     } else if (t.id == aimTargetId) {
-                        aimOnScreen = true
-                        val rad = 24.dp.toPx()
+                        aimVisible = sx > margin && sx < safeRight && sy > safeTop && sy < safeBottom
+                        drawCircle(color = AppGold, radius = 17.dp.toPx(), center = c)
                         drawCircle(
-                            color = COLOR_YELLOW,
-                            radius = rad,
-                            center = Offset(sx, sy),
-                            style = Stroke(width = 3.dp.toPx())
+                            color = Color.White, radius = 17.dp.toPx(), center = c,
+                            style = Stroke(width = 3.5f.dp.toPx())
                         )
-                        if (holdProgress > 0f) {
-                            drawArc(
-                                color = COLOR_GREEN,
-                                startAngle = -90f,
-                                sweepAngle = 360f * holdProgress,
-                                useCenter = false,
-                                topLeft = Offset(sx - rad, sy - rad),
-                                size = Size(rad * 2f, rad * 2f),
-                                style = Stroke(width = 6.dp.toPx())
-                            )
-                        }
                     } else {
                         drawCircle(
-                            color = Color.White.copy(alpha = 0.8f),
-                            radius = 12.dp.toPx(),
-                            center = Offset(sx, sy),
-                            style = Stroke(width = 2.dp.toPx())
+                            color = Color.White.copy(alpha = 0.9f), radius = 10.dp.toPx(), center = c,
+                            style = Stroke(width = 2.5f.dp.toPx())
                         )
                     }
                 }
 
-                val aim = targets.firstOrNull { it.id == aimTargetId }
-                if (aim != null && !aimOnScreen) {
+                // Freccia verso il prossimo cerchio, quando non è ben visibile sullo schermo
+                if (aim != null && !aimVisible) {
                     val ax = aim.direction.dot(right)
                     val ay = -aim.direction.dot(upV)
                     val len = sqrt(ax * ax + ay * ay)
                     if (len > 0.001f) {
                         val ux = ax / len
                         val uy = ay / len
-                        val r1 = 90.dp.toPx()
-                        val r2 = 140.dp.toPx()
-                        drawLine(
-                            color = COLOR_YELLOW,
-                            start = Offset(cx + ux * r1, cy + uy * r1),
-                            end = Offset(cx + ux * r2, cy + uy * r2),
-                            strokeWidth = 6.dp.toPx()
-                        )
-                        drawCircle(
-                            color = COLOR_YELLOW,
-                            radius = 10.dp.toPx(),
-                            center = Offset(cx + ux * r2, cy + uy * r2)
-                        )
+                        val base = minOf(w, h) * 0.36f
+                        // Punto a distanza "along" dal centro e "side" di lato rispetto alla direzione
+                        fun at(along: Float, side: Float) =
+                            Offset(cx + ux * along - uy * side, cy + uy * along + ux * side)
+                        val tip = at(base + 22.dp.toPx(), 0f)
+                        val wingA = at(base - 8.dp.toPx(), -20.dp.toPx())
+                        val notch = at(base, 0f)
+                        val wingB = at(base - 8.dp.toPx(), 20.dp.toPx())
+                        val arrow = Path().apply {
+                            moveTo(tip.x, tip.y)
+                            lineTo(wingA.x, wingA.y)
+                            lineTo(notch.x, notch.y)
+                            lineTo(wingB.x, wingB.y)
+                            close()
+                        }
+                        drawPath(arrow, AppGold)
+                        drawPath(arrow, Color.White, style = Stroke(width = 3.dp.toPx(), join = StrokeJoin.Round))
                     }
+                }
+            }
+
+            // Mirino e livella, sempre sopra ai cerchi
+            if (guiding) {
+                val ringR = 25.dp.toPx()
+                // L'anello diventa arancio se sei sul cerchio giusto ma ti muovi troppo in fretta per scattare.
+                val tooFast = aim != null && speedDeg > MAX_SPEED_DEG_S &&
+                        angleBetweenDeg(fwd, aim.direction) < SNAP_DEG
+                drawCircle(
+                    color = if (tooFast) AppHint else Color.White,
+                    radius = ringR,
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 4.dp.toPx())
+                )
+                if (holdProgress > 0f) {
+                    drawArc(
+                        color = AppGreen,
+                        startAngle = -90f,
+                        sweepAngle = 360f * holdProgress,
+                        useCenter = false,
+                        topLeft = Offset(cx - ringR, cy - ringR),
+                        size = Size(ringR * 2f, ringR * 2f),
+                        style = Stroke(width = 8.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                }
+
+                val nh = sqrt(fwd.x * fwd.x + fwd.y * fwd.y)
+                if (nh > 0.3f) {
+                    val hr = (fwd.y * right.x - fwd.x * right.y) / nh
+                    val hu = (fwd.y * upV.x - fwd.x * upV.y) / nh
+                    val tiltAbs = abs(Math.toDegrees(atan2(hu.toDouble(), hr.toDouble())).toFloat())
+                    val lvColor = levelColor(tiltAbs.roundToInt().toFloat())
+
+                    // Le misure della livella seguono le dimensioni del rettangolo dell'anteprima.
+                    val gap = 36.dp.toPx()
+                    val len = rectW / 2f + 8.dp.toPx()
+                    val leftA = Offset(cx - hr * gap, cy + hu * gap)
+                    val leftB = Offset(cx - hr * len, cy + hu * len)
+                    val rightA = Offset(cx + hr * gap, cy - hu * gap)
+                    val rightB = Offset(cx + hr * len, cy - hu * len)
+                    // Prima un contorno scuro, poi il colore: così si legge anche sul cielo chiaro.
+                    val outline = AppNight.copy(alpha = 0.75f)
+                    drawLine(outline, leftA, leftB, strokeWidth = 9.dp.toPx(), cap = StrokeCap.Round)
+                    drawLine(outline, rightA, rightB, strokeWidth = 9.dp.toPx(), cap = StrokeCap.Round)
+                    drawLine(lvColor, leftA, leftB, strokeWidth = 5.dp.toPx(), cap = StrokeCap.Round)
+                    drawLine(lvColor, rightA, rightB, strokeWidth = 5.dp.toPx(), cap = StrokeCap.Round)
                 }
             }
         }
 
-        // Numero grande della livella, sotto il mirino
-        if (stato == Stato.PRONTO || stato == Stato.ACQUISIZIONE) {
-            val tilt = computeTiltDeg(screenMatrix(rotation, dispRot))
-            if (tilt != null) {
-                val a = abs(tilt)
-                Text(
-                    text = "${a.roundToInt()}°",
-                    color = levelColor(a),
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .offset(y = 44.dp)
+        if (guiding) {
+            // Gradi di inclinazione, sotto il mirino
+            LevelPill(
+                tilt = { computeTiltDeg(screenMatrix(rotation, dispRot)) },
+                modifier = Modifier.align(Alignment.Center).offset(y = 53.dp)
+            )
+
+            // Sfumatura scura dietro ai pulsanti
+            val fade = listOf(AppNight.copy(alpha = 0f), AppNight.copy(alpha = 0.92f))
+            if (landscape) {
+                Box(
+                    Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(200.dp)
+                        .background(Brush.horizontalGradient(fade))
+                )
+            } else {
+                Box(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(230.dp)
+                        .background(Brush.verticalGradient(fade))
                 )
             }
-        }
 
-        // Testi in alto
-        if (stato == Stato.PRONTO || stato == Stato.ACQUISIZIONE) {
+            // Testi in alto: solo quelli che servono in quel momento
             Column(
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(12.dp)
-                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
-                    .padding(12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+                    .align(if (landscape && stato == Stato.ACQUISIZIONE) Alignment.TopStart else Alignment.TopCenter)
+                    .safeDrawingPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .widthIn(max = if (landscape) 480.dp else 420.dp),
+                horizontalAlignment =
+                    if (landscape && stato == Stato.ACQUISIZIONE) Alignment.Start else Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (stato == Stato.PRONTO) {
-                    Text(
+                if (!tracker.isAvailable) {
+                    InfoPill(
                         Lang.t(
-                            "Tieni il telefono dritto (verticale o orizzontale), verso l'orizzonte, e premi il cerchio bianco per iniziare.",
-                            "Hold the phone upright (portrait or landscape), facing the horizon, and press the white circle to start."
+                            "Questo telefono non ha il sensore di movimento necessario per scattare.",
+                            "This phone lacks the motion sensor needed to shoot."
                         ),
-                        color = Color.White, fontSize = 15.sp, textAlign = TextAlign.Center
+                        color = AppRed
+                    )
+                }
+                if (stato == Stato.PRONTO) {
+                    InfoPill(
+                        Lang.t("Inquadra l'orizzonte e premi", "Face the horizon and press"),
+                        fontSize = 17.sp
                     )
                     if (calScale == null) {
-                        Text(
+                        InfoPill(
                             Lang.t(
                                 "Prima sfera: la fotocamera si calibra da sola. Scegli un posto aperto, con edifici o alberi lontani e ben visibili (evita stanze e muri vicini).",
                                 "First sphere: the camera calibrates itself. Choose an open place with distant, clearly visible buildings or trees (avoid rooms and nearby walls)."
                             ),
-                            color = COLOR_YELLOW, fontSize = 12.sp, textAlign = TextAlign.Center
+                            color = AppHint, fontSize = 13.sp
+                        )
+                    } else if (!landscape) {
+                        InfoPill(
+                            Lang.t("Consiglio: gira il telefono in orizzontale", "Tip: turn the phone sideways"),
+                            color = AppHint, fontSize = 14.sp
                         )
                     }
                 } else {
-                    Text(
-                        Lang.t("Scatti: ", "Shots: ") + "${captured.size} / ${targets.size}",
-                        color = Color.White, fontSize = 18.sp
-                    )
-                    Text(
-                        if (speedDeg > MAX_SPEED_DEG_S) Lang.t("Muovi più piano…", "Move slower…")
-                        else Lang.t(
-                            "Punta il mirino sul cerchio giallo e tieni fermo.",
-                            "Aim the crosshair at the yellow circle and hold still."
-                        ),
-                        color = Color.White, fontSize = 15.sp, textAlign = TextAlign.Center
-                    )
-                    if (!landscape) {
-                        Text(
+                    ShotCounter(done = captured.size, total = targets.size)
+                    if (sensorStalled) {
+                        InfoPill(
                             Lang.t(
-                                "Cerca di ruotare il telefono sul suo asse verticale per avere una migliore composizione.",
-                                "Try to rotate the phone around its vertical axis for a better composition."
+                                "Sensore di movimento fermo: attendi, la cattura è in pausa.",
+                                "Motion sensor stalled: wait, capture is paused."
                             ),
-                            color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp,
-                            textAlign = TextAlign.Center
+                            color = AppRed
                         )
-                        Text(
+                    } else if (jumpDeg > 0f) {
+                        InfoPill(
                             Lang.t(
-                                "Esposizione e bilanciamento del bianco bloccati. Premi Termina per cucire quello che hai.",
-                                "Exposure and white balance locked. Press Finish to stitch what you have."
+                                "Dopo la pausa l'orientamento è cambiato di ${jumpDeg.roundToInt()}°. " +
+                                        "Se le miniature sembrano fuori posto, termina o annulla la sfera.",
+                                "After the pause the orientation changed by ${jumpDeg.roundToInt()}°. " +
+                                        "If the thumbnails look misplaced, finish or cancel the sphere."
                             ),
-                            color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp,
-                            textAlign = TextAlign.Center
+                            color = AppHint, fontSize = 14.sp
+                        )
+                    } else if (captured.isEmpty()) {
+                        InfoPill(
+                            Lang.t(
+                                "Porta il mirino sul cerchio giallo e resta fermo",
+                                "Bring the crosshair onto the yellow circle and hold still"
+                            )
                         )
                     }
                 }
-                val info = if (fov.isFallback) Lang.t("FOV DI RISERVA", "FALLBACK FOV") else "FOV"
-                val cal = calScale?.let { " (cal ×${"%.3f".format(Locale.US, it)})" }
-                    ?: Lang.t(" (non calibrato)", " (not calibrated)")
-                Text(
-                    "$info ${"%.1f".format(Locale.US, fov.horizontalDeg)}° x " +
-                            "${"%.1f".format(Locale.US, fov.verticalDeg)}°$cal · " +
-                            "f=${"%.2f".format(Locale.US, fov.focalLengthMm)} mm · " +
-                            "cam ${fov.cameraId} · " +
-                            (if (tracker.isAvailable) tracker.sensorName
-                            else Lang.t("SENSORE NON DISPONIBILE", "SENSOR UNAVAILABLE")) +
-                            " · ${speedDeg.toInt()}°/s",
-                    color = Color.White.copy(alpha = 0.5f), fontSize = 10.sp,
-                    textAlign = TextAlign.Center
+            }
+
+            // Pulsanti: in basso con il telefono in verticale, a destra in orizzontale
+            val lastButton: @Composable () -> Unit = {
+                val sphere = lastSphere
+                if (sphere != null) {
+                    LastSphereButton(
+                        thumb = sphere.thumb,
+                        description = Lang.t("Apri l'ultima sfera", "Open the last sphere"),
+                        onClick = { openSphere(sphere.uri) }
+                    )
+                } else {
+                    Spacer(Modifier.size(62.dp))
+                }
+            }
+            val shutterButton: @Composable () -> Unit = {
+                ShutterButton(
+                    description = Lang.t("Inizia la sfera", "Start the sphere"),
+                    onClick = { startSession() }
                 )
             }
-        }
+            val optionsButton: @Composable () -> Unit = {
+                SideButton(
+                    icon = AppIcon.SLIDERS,
+                    description = Lang.t("Opzioni", "Options"),
+                    onClick = { showOptions = true }
+                )
+            }
+            val undoButton: @Composable () -> Unit = {
+                SideButton(
+                    icon = AppIcon.UNDO,
+                    description = Lang.t("Rifai l'ultimo scatto", "Retake last shot"),
+                    label = Lang.t("Rifai ultimo", "Retake last"),
+                    enabled = captured.isNotEmpty(),
+                    onClick = { undoLastShot() }
+                )
+            }
+            val finishButton: @Composable () -> Unit = {
+                FinishButton(
+                    progress = if (targets.isEmpty()) 0f else captured.size.toFloat() / targets.size,
+                    label = Lang.t("Termina", "Finish"),
+                    enabled = captured.isNotEmpty(),
+                    onClick = { startStitching() }
+                )
+            }
+            val cancelButton: @Composable () -> Unit = {
+                SideButton(
+                    icon = AppIcon.CLOSE,
+                    description = Lang.t("Annulla la sfera", "Cancel the sphere"),
+                    label = Lang.t("Annulla", "Cancel"),
+                    onClick = { showCancelDialog = true }
+                )
+            }
+            val buttons = if (stato == Stato.PRONTO) listOf(lastButton, shutterButton, optionsButton)
+            else listOf(undoButton, finishButton, cancelButton)
 
-        // Controlli in basso
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(bottom = 32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            when (stato) {
-                Stato.PRONTO -> {
-                    // Tiny Planet a sinistra, pulsante di scatto al centro, Opzioni a destra
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                            Button(
-                                onClick = { pickLauncher.launch("image/*") },
-                                contentPadding = PaddingValues(horizontal = 12.dp)
-                            ) { Text("Tiny Planet", fontSize = 13.sp, maxLines = 1) }
-                        }
-                        Box(contentAlignment = Alignment.Center) {
-                            Box(
-                                modifier = Modifier
-                                    .size(76.dp)
-                                    .border(4.dp, Color.White, CircleShape)
-                                    .padding(8.dp)
-                                    .background(Color.White, CircleShape)
-                                    .clickable { startSession() }
-                            )
-                        }
-                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                            Button(
-                                onClick = { showOptions = true },
-                                contentPadding = PaddingValues(horizontal = 12.dp)
-                            ) { Text(Lang.t("Opzioni", "Options"), fontSize = 13.sp, maxLines = 1) }
+            if (landscape) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .safeDrawingPadding()
+                        .padding(end = 16.dp)
+                        .width(110.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(if (stato == Stato.PRONTO) 26.dp else 10.dp)
+                ) {
+                    for (b in buttons) b()
+                }
+                if (stato == Stato.PRONTO) {
+                    ModeSwitch(
+                        onTinyPlanet = { pickLauncher.launch("image/*") },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .safeDrawingPadding()
+                            .padding(bottom = 12.dp)
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .safeDrawingPadding()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    if (stato == Stato.PRONTO) {
+                        ModeSwitch(onTinyPlanet = { pickLauncher.launch("image/*") })
+                        Spacer(Modifier.height(24.dp))
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        for (b in buttons) {
+                            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) { b() }
                         }
                     }
                 }
-                Stato.ACQUISIZIONE -> {
-                    // In orizzontale c'è poco spazio in altezza: i pulsanti stanno tutti su una riga.
-                    if (!landscape) {
-                        Button(
-                            onClick = { undoLastShot() },
-                            enabled = captured.isNotEmpty()
-                        ) { Text(Lang.t("Rifai l'ultimo scatto", "Retake last shot")) }
-                        Spacer(Modifier.height(10.dp))
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        if (landscape) {
-                            Button(
-                                onClick = { undoLastShot() },
-                                enabled = captured.isNotEmpty()
-                            ) { Text(Lang.t("Rifai l'ultimo", "Retake last")) }
-                        }
-                        Button(onClick = { showCancelDialog = true }) {
-                            Text(Lang.t("Annulla", "Cancel"))
-                        }
-                        Button(
-                            onClick = { startStitching() },
-                            enabled = captured.isNotEmpty()
-                        ) { Text(Lang.t("Termina", "Finish")) }
-                    }
-                }
-                else -> {}
             }
         }
 
-        // Schermata di elaborazione / risultato
-        if (stato == Stato.ELABORAZIONE || stato == Stato.RISULTATO) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.92f))
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .padding(24.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                if (stato == Stato.ELABORAZIONE) {
-                    val phase = when {
-                        progress < 0.45f -> Lang.t("Allineamento degli scatti…", "Aligning the shots…")
-                        progress < 0.95f -> Lang.t("Cucitura della sfera…", "Stitching the sphere…")
-                        else -> Lang.t("Salvataggio…", "Saving…")
-                    }
-                    Text(
-                        Lang.t("Sto costruendo la sfera…", "Building the sphere…"),
-                        color = Color.White, fontSize = 20.sp
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    LinearProgressIndicator(
-                        progress = { progress.coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        "$phase ${(progress * 100).roundToInt()}%",
-                        color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        Lang.t(
-                            "Può volerci da qualche decina di secondi a un paio di minuti. Tieni lo schermo acceso e l'app aperta.",
-                            "This can take from several seconds to a couple of minutes. Keep the screen on and the app open."
-                        ),
-                        color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp,
-                        textAlign = TextAlign.Center
-                    )
-                } else {
-                    Text(
-                        if (resultIsError) Lang.t("Qualcosa è andato storto", "Something went wrong")
-                        else Lang.t(
-                            "Sfera salvata in ${PhotosphereWriter.GALLERY_DIR}",
-                            "Sphere saved to ${PhotosphereWriter.GALLERY_DIR}"
-                        ),
-                        color = Color.White, fontSize = 20.sp, textAlign = TextAlign.Center
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    val uri = resultUri
-                    if (uri != null) {
-                        Button(onClick = {
-                            try {
-                                val intent = Intent(Intent.ACTION_VIEW)
-                                    .setDataAndType(uri, "image/jpeg")
-                                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                context.startActivity(intent)
-                            } catch (e: Exception) {
-                                Log.w(TAG, "Impossibile aprire l'immagine", e)
-                                Toast.makeText(
-                                    context,
-                                    Lang.t(
-                                        "Nessuna app per aprire l'immagine",
-                                        "No app available to open the image"
-                                    ),
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            }
-                        }) { Text(Lang.t("Apri", "Open")) }
-                        Spacer(Modifier.height(8.dp))
-                        Button(onClick = { tinyUri = uri }) { Text("Tiny Planet") }
-                        Spacer(Modifier.height(8.dp))
-                    }
-                    Button(onClick = { resetToReady(deleteFiles = false) }) {
-                        Text(Lang.t("Nuova sessione", "New session"))
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    TextButton(onClick = { showDetails = !showDetails }) {
-                        Text(
-                            Lang.t("Dettagli tecnici", "Technical details") +
-                                    if (showDetails || resultIsError) " ▲" else " ▼",
-                            color = Color.White.copy(alpha = 0.7f)
-                        )
-                    }
-                    if (showDetails || resultIsError) {
-                        Text(
-                            resultText,
-                            color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp,
-                            textAlign = TextAlign.Center
-                        )
-                    }
-                }
-            }
+        if (stato == Stato.ELABORAZIONE) {
+            ProcessingScreen(progress = { progress })
+        }
+        if (stato == Stato.RISULTATO) {
+            ResultScreen(
+                uri = resultUri,
+                isError = resultIsError,
+                report = resultText,
+                shots = captured.size,
+                landscape = landscape,
+                onOpen = { openSphere(it) },
+                onTinyPlanet = { tinyUri = it },
+                onRetry = { findLastSession(context)?.let { startStitching(it) } },
+                onNew = { resetToReady(deleteFiles = false) }
+            )
         }
 
         if (showCancelDialog) {
@@ -1233,7 +1426,15 @@ private fun CameraContent() {
         // Schermate aperte sopra tutto il resto
         val tinyNow = tinyUri
         if (tinyNow != null) {
-            TinyPlanetScreen(sourceUri = tinyNow, onClose = { tinyUri = null })
+            // "key": scegliendo un'altra sfera la schermata riparte da zero.
+            key(tinyNow) {
+                TinyPlanetScreen(
+                    sourceUri = tinyNow,
+                    onPickAnother = { pickLauncher.launch("image/*") },
+                    onOpen = { openSphere(it) },
+                    onClose = { tinyUri = null }
+                )
+            }
         }
         if (showOptions) {
             OptionsScreen(
@@ -1248,6 +1449,18 @@ private fun CameraContent() {
                     lastSession?.deleteRecursively()
                     lastSession = findLastSession(context)
                 },
+                techInfo = "FOV ${"%.1f".format(Locale.US, fov.horizontalDeg)}° x " +
+                        "${"%.1f".format(Locale.US, fov.verticalDeg)}°" +
+                        (if (fov.isFallback) Lang.t(" (di riserva)", " (fallback)") else "") + "\n" +
+                        Lang.t("Calibrazione: ", "Calibration: ") +
+                        (calScale?.let { "×${"%.3f".format(Locale.US, it)}" }
+                            ?: Lang.t("non ancora fatta", "not done yet")) + "\n" +
+                        Lang.t("Focale: ", "Focal length: ") +
+                        "${"%.2f".format(Locale.US, fov.focalLengthMm)} mm · cam ${fov.cameraId}\n" +
+                        Lang.t("Sensore: ", "Sensor: ") +
+                        (if (tracker.isAvailable) tracker.sensorName
+                        else Lang.t("non disponibile", "unavailable")),
+                onShowTutorial = onShowTutorial,
                 onClose = { showOptions = false }
             )
         }

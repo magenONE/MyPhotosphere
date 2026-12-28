@@ -25,11 +25,27 @@ object Options {
         prefs(context).edit().putBoolean("salva_posizione", on).apply()
     }
 
+    // Suoni di conferma/errore dopo ogni scatto: accesi di default.
+    fun shotSounds(context: Context): Boolean =
+        prefs(context).getBoolean("suoni_scatto", true)
+
+    fun saveShotSounds(context: Context, on: Boolean) {
+        prefs(context).edit().putBoolean("suoni_scatto", on).apply()
+    }
+
     // Per ora il valore predefinito è "conserva", per non perdere sessioni durante i test.
     fun keepPartials(context: Context): Boolean =
         prefs(context).getBoolean("conserva_parziali", true)
 
     fun saveKeepPartials(context: Context, keep: Boolean) {
         prefs(context).edit().putBoolean("conserva_parziali", keep).apply()
+    }
+
+    // Il tutorial si apre da solo soltanto la prima volta.
+    fun tutorialSeen(context: Context): Boolean =
+        prefs(context).getBoolean("tutorial_visto", false)
+
+    fun saveTutorialSeen(context: Context) {
+        prefs(context).edit().putBoolean("tutorial_visto", true).apply()
     }
 }
