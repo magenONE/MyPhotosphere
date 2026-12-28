@@ -27,7 +27,7 @@ If you miss the same thing, I hope it is useful to you too.
 ## Screenshots
 <p align="center"> 
 <a href="docs/images/optionsscreenshot.jpg"> <img src="docs/images/optionsscreenshot.jpg" width="100%" alt="Screen Options"> </a>
-<a href="docs/images/capture.jpg"> <img src="docs/images/capture.jpg" width="300" alt="Capture screen Horizontal"> </a>
+<a href="docs/images/capture.jpg"> <img src="docs/images/capture.jpg" width="340" alt="Capture screen Horizontal"> </a>
 <a href="docs/images/panotest.jpg"> <img src="docs/images/panotest.jpg" width="300" alt="Panorama"> </a>
 </p>
 
@@ -44,8 +44,8 @@ Mainly developed on a Pixel 8a, and also tried on a Motorola g84, a Samsung tabl
 Note: Google has announced a developer verification program for apps on certified Android devices. How it will affect apps installed outside the Play Store is still evolving, so if installation is blocked on your phone, please open an issue.
 
 <p align="center"> 
-<a href="docs/images/planet.jpg"> <img src="docs/images/planet.jpg" width="300" alt="Tiny Planet output"> </a> <br>
-<a href="docs/images/tinyplanet.jpg"> <img src="docs/images/tinyplanet.jpg" width="300" alt="Tiny Planet Editor"> </a>
+<a href="docs/images/planet.gif"> <img src="docs/images/planet.gif" width="300" alt="Tiny Planet output"> </a> <br>
+<a href="docs/images/tinyplanetedit.jpg"> <img src="docs/images/tinyplanetedit.jpg" width="300" alt="Tiny Planet Editor"> </a>
 </p>
 
 ## Taking your first sphere
