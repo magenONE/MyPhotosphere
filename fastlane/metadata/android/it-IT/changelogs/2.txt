@@ -1,0 +1,6 @@
+• Interfaccia completamente nuova
+• Tutorial iniziale, da rivedere quando vuoi dalle Opzioni
+• Livella con i gradi, sempre visibile
+• La schermata finale mostra la sfera; "Riprova" se la cucitura non riesce
+• Tiny Planet: si gira e si ingrandisce con le dita
+• Il tasto indietro non interrompe più la cattura per sbaglio

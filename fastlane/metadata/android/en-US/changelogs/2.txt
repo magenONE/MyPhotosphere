@@ -1,0 +1,6 @@
+• Completely new interface
+• Introductory tutorial, which you can watch again from the Options
+• Level with degrees, always visible
+• The final screen shows the sphere; "Try again" if stitching fails
+• Tiny Planet: turn and zoom it with your fingers
+• The back button no longer interrupts a capture by mistake

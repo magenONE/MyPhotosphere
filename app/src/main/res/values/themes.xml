@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <style name="Theme.MyPhotosphere" parent="android:Theme.Material.Light.NoActionBar" />
+    <!-- Blu notte dell'app: evita il lampo bianco all'apertura -->
+    <color name="app_night">#FF081226</color>
+
+    <style name="Theme.MyPhotosphere" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/app_night</item>
+    </style>
 </resources>
