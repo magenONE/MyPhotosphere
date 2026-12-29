@@ -26,9 +26,17 @@ If you miss the same thing, I hope it is useful to you too.
 - No ads, no tracking, no network access, no Google Play Services
 
 ## Screenshots
-<p align="center"> 
-<a href="docs/images/optionsscreenshot.jpg"> <img src="docs/images/optionsscreenshot.jpg" width="100%" alt="Screen Options"> </a>
-<a href="docs/images/capture.jpg"> <img src="docs/images/capture.jpg" width="340" alt="Capture screen Horizontal"> </a>
+<p align="center">
+<a href="docs/images/start.jpg"> <img src="docs/images/start.jpg" width="240" alt="Start screen"> </a>
+<a href="docs/images/capturing.jpg"> <img src="docs/images/capturing.jpg" width="240" alt="Capture in progress"> </a>
+<a href="docs/images/tutorial.jpg"> <img src="docs/images/tutorial.jpg" width="240" alt="Tutorial"> </a>
+</p>
+<p align="center">
+<a href="docs/images/result.jpg"> <img src="docs/images/result.jpg" width="100%" alt="Finished sphere"> </a>
+</p>
+<p align="center">
+<a href="docs/images/tinyplanet.jpg"> <img src="docs/images/tinyplanet.jpg" width="240" alt="Tiny Planet editor"> </a>
+<a href="docs/images/options.jpg"> <img src="docs/images/options.jpg" width="240" alt="Options"> </a>
 <a href="docs/images/panotest.jpg"> <img src="docs/images/panotest.jpg" width="300" alt="Panorama"> </a>
 </p>
 
@@ -44,9 +52,8 @@ Mainly developed on a Pixel 8a, and also tried on a Motorola g84, a Samsung tabl
 
 Note: Google has announced a developer verification program for apps on certified Android devices. How it will affect apps installed outside the Play Store is still evolving, so if installation is blocked on your phone, please open an issue.
 
-<p align="center"> 
-<a href="docs/images/planet.gif"> <img src="docs/images/planet.gif" width="300" alt="Tiny Planet output"> </a> <br>
-<a href="docs/images/tinyplanetedit.jpg"> <img src="docs/images/tinyplanetedit.jpg" width="300" alt="Tiny Planet Editor"> </a>
+<p align="center">
+<a href="docs/images/planet.gif"> <img src="docs/images/planet.gif" width="300" alt="Tiny Planet output"> </a>
 </p>
 
 ## Taking your first sphere
