@@ -1,18 +1,20 @@
 MyPhotosphere cattura vere sfere a 360°, come la vecchia modalità "Photo Sphere" di Google Camera, e le salva in un formato che Google Foto e altri visualizzatori riconoscono come 360° (si trascina per guardarsi intorno).
 
-Come funziona: tieni il telefono dritto, premi l'otturatore e punta i cerchi che compaiono intorno a te. L'app scatta quando stai fermo, blocca esposizione e bilanciamento del bianco, poi allinea e cuce tutto sul telefono.
+Come funziona: inquadra l'orizzonte, premi l'otturatore e segui i cerchi che compaiono intorno a te. L'app scatta quando stai fermo, blocca esposizione e bilanciamento del bianco, poi allinea e cuce tutto sul telefono.
 
 Funzioni:
-• Scatto guidato con griglia sferica, livella e miniature degli scatti già fatti
-• Scatto in verticale o in orizzontale (l'orientamento si blocca dopo il primo scatto)
+• Tutorial iniziale con animazioni e un mirino di prova
+• Scatto guidato con griglia sferica, livella, miniature degli scatti già fatti e suoni di conferma
+• Scatto in verticale o in orizzontale (l'orientamento si blocca quando inizi la sfera)
 • Allineamento automatico con riconoscimento dei punti comuni e fusione che nasconde le giunture
 • Autocalibrazione del campo visivo con la prima sfera
 • Le sfere parziali vengono ritagliate in un rettangolo pulito
 • Strumento "Tiny Planet" con anteprima in tempo reale, per trasformare una sfera in un piccolo pianeta
-• Conserva (o elimina) le foto parziali, nascoste dalla galleria
+• Conserva (o elimina) le foto parziali, che puoi nascondere dalla galleria
+• Posizione nei dati della foto, facoltativa e spenta finché non la attivi: è l'unico motivo per cui l'app può chiedere il permesso di posizione
 • Italiano e inglese
 • Niente pubblicità, niente tracciamento, nessun accesso alla rete, niente Google Play Services
 
-Le sfere vengono salvate in DCIM/MyPhotosphere. Per risultati migliori ruota su te stesso tenendo il telefono vicino al corpo ed evita soggetti in movimento. Gli oggetti vicini possono mostrare qualche doppione.
+Le sfere vengono salvate in DCIM/MyPhotosphere. Per risultati migliori non girare su te stesso: scegli un punto a terra, tieni il telefono fermo lì sopra e giragli intorno a piccoli passi, meglio se in orizzontale. Evita i soggetti in movimento. Gli oggetti vicini possono mostrare qualche doppione.
 
 Software libero, GNU GPL v3 o successiva. Fatta da magen1 per i buoni vecchi fotografi di photosphere.
